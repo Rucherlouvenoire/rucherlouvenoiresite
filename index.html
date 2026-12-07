@@ -4,14 +4,111 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Administration - Rucher de la Louve Noire</title>
+  <meta name="robots" content="noindex, nofollow">
+  <title>Accès administrateur — Rucher de la Louve Noire</title>
+
+  <script>
+    const params = new URLSearchParams(location.hash.slice(1));
+    const recoveryToken = params.get('recovery_token');
+    const inviteToken = params.get('invite_token');
+
+    if (recoveryToken || inviteToken) {
+      history.replaceState(null, '', location.pathname + location.search);
+    }
+  </script>
+
   <script src="https://identity.netlify.com/v1/netlify-identity-widget.js"></script>
+
+  <style>
+    body {
+      font: 16px/1.6 system-ui, sans-serif;
+      max-width: 600px;
+      margin: 3rem auto;
+      padding: 0 1rem;
+    }
+    label { display: block; margin: 1rem 0; }
+    input {
+      display: block;
+      width: 100%;
+      max-width: 400px;
+      padding: .7rem;
+      box-sizing: border-box;
+    }
+    button { padding: .7rem 1rem; cursor: pointer; }
+  </style>
 </head>
+
 <body>
   <h1>Rucher de la Louve Noire</h1>
   <p>Accès à mon administration privée</p>
-  <button type="button" onclick="netlifyIdentity.open('login')">
+
+  <button id="login" type="button"
+    onclick="netlifyIdentity.open('login')">
     Connexion administrateur
   </button>
+
+  <section id="reset" hidden>
+    <h2>Créer mon mot de passe administrateur</h2>
+
+    <form id="resetForm">
+      <label>Nouveau mot de passe (12 caractères minimum)
+        <input id="password" type="password"
+          minlength="12" autocomplete="new-password" required>
+      </label>
+
+      <label>Confirmer le mot de passe
+        <input id="confirmation" type="password"
+          minlength="12" autocomplete="new-password" required>
+      </label>
+
+      <button id="submit" type="submit">
+        Enregistrer mon mot de passe
+      </button>
+    </form>
+  </section>
+
+  <p id="status" role="status" aria-live="polite"></p>
+
+  <script>
+    if (recoveryToken || inviteToken) {
+      document.getElementById('login').hidden = true;
+      document.getElementById('reset').hidden = false;
+
+      document.getElementById('resetForm').addEventListener('submit', async (event) => {
+        event.preventDefault();
+
+        const password = document.getElementById('password').value;
+        const confirmation = document.getElementById('confirmation').value;
+        const status = document.getElementById('status');
+
+        if (password !== confirmation) {
+          status.textContent = 'Les deux mots de passe ne correspondent pas.';
+          return;
+        }
+
+        const button = document.getElementById('submit');
+        button.disabled = true;
+        status.textContent = 'Vérification et enregistrement…';
+
+        try {
+          if (recoveryToken) {
+            const user = await netlifyIdentity.gotrue.recover(recoveryToken, true);
+            await user.update({password});
+          } else {
+            await netlifyIdentity.gotrue.acceptInvite(inviteToken, password, true);
+          }
+
+          document.getElementById('resetForm').reset();
+          document.getElementById('reset').hidden = true;
+          status.textContent = 'Mot de passe enregistré. Tu peux te connecter.';
+          document.getElementById('login').hidden = false;
+
+        } catch (error) {
+          status.textContent = 'Lien expiré ou invalide. Demande un nouveau lien de réinitialisation.';
+          button.disabled = false;
+        }
+      });
+    }
+  </script>
 </body>
 </html>
