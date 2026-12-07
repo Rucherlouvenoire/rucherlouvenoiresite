@@ -1,0 +1,22 @@
+import {json,bad,inJSON,getSettings,enabled,readyForCard,saveOrder,buildOrder,now,sendRequestEmails} from '../lib/rln-service.mjs';
+import {allowedCard} from '../lib/rln-core.mjs';
+export const handler=async event=>{
+ if(event.httpMethod!=='POST')return json(405,{error:'Méthode refusée'});
+ if(!enabled())return json(503,{error:'Les commandes ne sont pas encore ouvertes. Contactez-moi pour commander.'});
+ let o;
+ try{
+  const b=inJSON(event);if(b.website)throw Error('Demande invalide');const s=await getSettings();o=buildOrder(b,s);
+  if(o.payment==='card'&&(!readyForCard()||!allowedCard(o.quote,s)))return json(409,{error:'Le montant de livraison doit d’abord être confirmé ou le paiement par carte n’est pas encore disponible. Choisissez le virement ou contactez-moi.'});
+  await saveOrder(o);
+  if(o.payment==='card'){
+   const checkoutBody={checkout_reference:o.id,amount:o.quote.totalCents/100,currency:'EUR',merchant_code:process.env.SUMUP_MERCHANT_CODE,description:'Rucher de la Louve Noire — '+o.id,hosted_checkout:{enabled:true},redirect_url:`https://rucherdelalouvenoire.fr/paiement.html?ref=${encodeURIComponent(o.id)}`,return_url:'https://rucher-louve-noire-site.netlify.app/.netlify/functions/rln-webhook'};
+   const r=await fetch('https://api.sumup.com/v0.1/checkouts',{method:'POST',headers:{Authorization:'Bearer '+process.env.SUMUP_API_KEY,'Content-Type':'application/json'},body:JSON.stringify(checkoutBody),signal:AbortSignal.timeout(12000)});
+   const data=await r.json().catch(()=>({}));
+   if(!r.ok||!data?.id||!/^https:\/\//.test(data.hosted_checkout_url||''))throw Error('Paiement indisponible, aucune somme encaissée');
+   const u=new URL(data.hosted_checkout_url);if(u.hostname!=='checkout.sumup.com'&&!u.hostname.endsWith('.sumup.com'))throw Error('Adresse SumUp inattendue');
+   o.checkoutId=data.id;o.checkoutUrl=data.hosted_checkout_url;o.updatedAt=now();await saveOrder(o);
+  }
+  if(o.payment!=='card') await sendRequestEmails(o);
+  return json(200,{reference:o.id,token:o.token,status:o.status,payment:o.payment,checkoutUrl:o.checkoutUrl||null,quote:o.quote,message:o.quote.needsQuote?'Devis de livraison à confirmer avant tout règlement.':'Demande enregistrée. Aucun paiement ne doit être considéré comme confirmé à ce stade.'});
+ }catch(e){if(o){o.status='ERROR';o.updatedAt=now();await saveOrder(o).catch(()=>{})}console.error('creation commande',e.message);return bad(e,503)}
+};
