@@ -1,0 +1,14 @@
+{
+  "name": "rucher-louve-noire-services",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Fonctions de paiement et administration du Rucher de la Louve Noire",
+  "dependencies": {
+    "@netlify/blobs": "^11.1.12",
+    "@netlify/aws-lambda-compat": "^2.0.4",
+    "@netlify/identity": "^2.0.1"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
