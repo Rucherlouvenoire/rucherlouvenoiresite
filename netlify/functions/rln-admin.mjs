@@ -1,3 +1,5 @@
+import { withLambda } from '@netlify/aws-lambda-compat';
+import { getUser } from '@netlify/identity';
 import {json,bad,inJSON,getSettings,setSettings,ordersStore,getOrder,saveOrder,sendPaidEmails,adminOrder,now,enabled} from '../lib/rln-service.mjs';
 import {cleanSettings} from '../lib/rln-core.mjs';
 // Legacy Netlify Functions handler: Identity widget passes a bearer JWT.
@@ -10,7 +12,7 @@ function permitted(context){
  const roles=user.app_metadata?.roles||user.appMetadata?.roles||user.roles||[];
  return !!process.env.RLN_ADMIN_EMAIL && email===process.env.RLN_ADMIN_EMAIL.trim().toLowerCase() && Array.isArray(roles)&&roles.includes('admin');
 }
-export const handler=async (event, context)=>{
+const handler=async (event, context)=>{
  try{
   if(!permitted(context))return json(403,{error:'Accès réservé à l’administrateur du Rucher de la Louve Noire'});
   if(event.httpMethod==='GET'){
@@ -44,3 +46,28 @@ export const handler=async (event, context)=>{
   return json(405,{error:'Méthode refusée'});
  }catch(err){console.error('admin',err.message);return bad(err,500)}
 };
+
+// v2 runtime provides automatic Netlify Blobs context. Authentication is
+// evaluated by Netlify Identity, not by decoding client-supplied JWTs.
+// Legacy identity-widget sends Authorization: Bearer rather than the nf_jwt cookie.
+// Verify that bearer with this SITE's real Netlify Identity API when needed.
+// Never trust JWT claims decoded only in the browser or by an unverified parser.
+async function verifiedIdentityUser(event) {
+  const sessionUser = await getUser();
+  if (sessionUser) return { email: sessionUser.email, app_metadata: { roles: sessionUser.roles || [] } };
+  const header = event.headers?.authorization || event.headers?.Authorization || '';
+  if (!/^Bearer [a-zA-Z0-9._~+/-]+={0,2}$/.test(header)) return null;
+  const response = await fetch('https://rucher-louve-noire-site.netlify.app/.netlify/identity/user', {
+    method: 'GET', headers: { Authorization: header }, redirect: 'error', signal: AbortSignal.timeout(7000),
+  });
+  if (!response.ok) return null;
+  const user = await response.json();
+  if (!user || typeof user.email !== 'string' || !Array.isArray(user.app_metadata?.roles)) return null;
+  return { email: user.email, app_metadata: { roles: user.app_metadata.roles } };
+}
+export default withLambda(async (event, context) => {
+  let trustedUser = null;
+  try { trustedUser = await verifiedIdentityUser(event); }
+  catch (error) { console.error('Echec verification Netlify Identity', error.message); }
+  return handler(event, { ...context, clientContext: { user: trustedUser } });
+});

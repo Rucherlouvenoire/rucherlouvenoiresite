@@ -1,6 +1,7 @@
+import { withLambda } from '@netlify/aws-lambda-compat';
 import {json,bad,inJSON,getSettings,enabled,readyForCard,saveOrder,buildOrder,now,sendRequestEmails} from '../lib/rln-service.mjs';
 import {allowedCard} from '../lib/rln-core.mjs';
-export const handler=async event=>{
+const handler=async event=>{
  if(event.httpMethod!=='POST')return json(405,{error:'Méthode refusée'});
  if(!enabled())return json(503,{error:'Les commandes ne sont pas encore ouvertes. Contactez-moi pour commander.'});
  let o;
@@ -20,3 +21,6 @@ export const handler=async event=>{
   return json(200,{reference:o.id,token:o.token,status:o.status,payment:o.payment,checkoutUrl:o.checkoutUrl||null,quote:o.quote,message:o.quote.needsQuote?'Devis de livraison à confirmer avant tout règlement.':'Demande enregistrée. Aucun paiement ne doit être considéré comme confirmé à ce stade.'});
  }catch(e){if(o){o.status='ERROR';o.updatedAt=now();await saveOrder(o).catch(()=>{})}console.error('creation commande',e.message);return bad(e,503)}
 };
+
+// Modern Netlify Function: enables zero-config Blobs runtime context.
+export default withLambda(handler);
