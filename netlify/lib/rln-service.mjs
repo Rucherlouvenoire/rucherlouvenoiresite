@@ -5,8 +5,10 @@ export const json=(code,obj)=>({statusCode:code,headers:{'Content-Type':'applica
 export const bad=(e,code=400)=>json(code,{error:e.message||'La demande n’a pas pu être traitée',type:e.code||'ERROR'});
 export const only=(e,method)=>e.httpMethod===method;
 export const inJSON=e=>{if((e.body||'').length>18000)throw new Error('Données trop volumineuses');return JSON.parse(e.body||'{}')};
-export function ordersStore(){return getStore({name:'rln-orders',consistency:'strong'});}
-export function settingsStore(){return getStore({name:'rln-settings',consistency:'strong'});}
+// Site-wide Blobs stores are shared across deploys. Isolate preview/test data.
+const namespaced = name => process.env.CONTEXT === 'production' ? name : `${name}-test`;
+export function ordersStore(){return getStore({name:namespaced('rln-orders'),consistency:'strong'});}
+export function settingsStore(){return getStore({name:namespaced('rln-settings'),consistency:'strong'});}
 export async function getSettings(){let data=await settingsStore().get('settings',{type:'json'});return data?cleanSettings(data):defaults();}
 export async function setSettings(s){await settingsStore().setJSON('settings',cleanSettings(s));}
 export const now=()=>new Date().toISOString();
