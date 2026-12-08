@@ -1,5 +1,5 @@
 import { withLambda } from '@netlify/aws-lambda-compat';
-import {json,bad,inJSON,getSettings,enabled,readyForCard,saveOrder,buildOrder,now,sendRequestEmails} from '../lib/rln-service.mjs';
+import {json,bad,inJSON,getSettings,enabled,readyForCard,ordersStore,saveOrder,buildOrder,now,sendRequestEmails} from '../lib/rln-service.mjs';
 import {allowedCard} from '../lib/rln-core.mjs';
 const handler=async event=>{
  if(event.httpMethod!=='POST')return json(405,{error:'Méthode refusée'});
@@ -7,6 +7,7 @@ const handler=async event=>{
  let o;
  try{
   const b=inJSON(event);if(b.website)throw Error('Demande invalide');const s=await getSettings();o=buildOrder(b,s);
+  if((Object.hasOwn(b,'expectedTotal')&&b.expectedTotal!==o.quote.totalCents)||(Object.hasOwn(b,'expectedMarketDate')&&b.expectedMarketDate!==o.quote.marketDate))return json(409,{error:'Les conditions ont changé. Vérifiez le récapitulatif actualisé.'});
   if(o.payment==='card'&&(!readyForCard()||!allowedCard(o.quote,s)))return json(409,{error:'Le montant de livraison doit d’abord être confirmé ou le paiement par carte n’est pas encore disponible. Choisissez le virement ou contactez-moi.'});
   await saveOrder(o);
   if(o.payment==='card'){
@@ -16,6 +17,7 @@ const handler=async event=>{
    if(!r.ok||!data?.id||!/^https:\/\//.test(data.hosted_checkout_url||''))throw Error('Paiement indisponible, aucune somme encaissée');
    const u=new URL(data.hosted_checkout_url);if(u.hostname!=='checkout.sumup.com'&&!u.hostname.endsWith('.sumup.com'))throw Error('Adresse SumUp inattendue');
    o.checkoutId=data.id;o.checkoutUrl=data.hosted_checkout_url;o.updatedAt=now();await saveOrder(o);
+   await ordersStore().setJSON('checkout/'+o.checkoutId,{reference:o.id});
   }
   if(o.payment!=='card') await sendRequestEmails(o);
   return json(200,{reference:o.id,token:o.token,status:o.status,payment:o.payment,checkoutUrl:o.checkoutUrl||null,quote:o.quote,message:o.quote.needsQuote?'Devis de livraison à confirmer avant tout règlement.':'Demande enregistrée. Aucun paiement ne doit être considéré comme confirmé à ce stade.'});
