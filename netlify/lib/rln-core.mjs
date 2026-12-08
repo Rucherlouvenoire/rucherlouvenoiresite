@@ -37,7 +37,15 @@ export function calculate(cart,fulfillment,s=defaults()){
  const discount1000=Math.round(Math.floor(n1000/6)*6*s.prices['printemps:1000']*0.05);
  const discount=discount500+discount1000;
  const shipping=fulfillment==='delivery'?deliveryCost(n500,n1000,nPate):{cents:0,needsQuote:false,boxes:0,detail:'Retrait gratuit'};
- return {subtotalCents:subtotal,discountCents:discount,productsCents:subtotal-discount,shippingCents:shipping.cents,totalCents:shipping.cents===null?null:subtotal-discount+shipping.cents,n500,n1000,nPate,count,needsQuote:shipping.needsQuote,shippingDetail:shipping.detail,shippingBoxes:shipping.boxes};
+ const marketDate=fulfillment==='pickup'?upcomingMarketDate(s.nextMarket):null;
+ return {marketDate,subtotalCents:subtotal,discountCents:discount,productsCents:subtotal-discount,shippingCents:shipping.cents,totalCents:shipping.cents===null?null:subtotal-discount+shipping.cents,n500,n1000,nPate,count,needsQuote:shipping.needsQuote,shippingDetail:shipping.detail,shippingBoxes:shipping.boxes};
+}
+function upcomingMarketDate(value){
+ if(typeof value!=='string'||!/^20\d\d-\d\d-\d\d$/.test(value))return null;
+ const parsed=new Date(value+'T12:00:00Z');
+ if(!Number.isFinite(parsed.getTime())||parsed.toISOString().slice(0,10)!==value)return null;
+ const parts=Object.fromEntries(new Intl.DateTimeFormat('fr-FR',{timeZone:'Europe/Paris',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date()).map(x=>[x.type,x.value]));
+ return value>=parts.year+'-'+parts.month+'-'+parts.day?value:null;
 }
 function colissimo(kg){const rates=[{w:2,c:1119},{w:5,c:1739},{w:10,c:2529}];return rates.find(x=>kg<=x.w)?.c??null;}
 export function deliveryCost(n500,n1000,nPate){
