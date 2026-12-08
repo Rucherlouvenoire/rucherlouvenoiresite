@@ -8,3 +8,6 @@
   [headers.values]
     Cache-Control = "no-store"
     X-Robots-Tag = "noindex, nofollow"
+
+[functions."rln-*"]
+  included_files = ["netlify/lib/entete-rucher.png"]

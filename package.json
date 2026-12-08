@@ -6,7 +6,8 @@
   "dependencies": {
     "@netlify/blobs": "^11.1.12",
     "@netlify/aws-lambda-compat": "^2.0.4",
-    "@netlify/identity": "^2.0.1"
+    "@netlify/identity": "^2.0.1",
+    "nodemailer": "^7.0.13"
   },
   "engines": {
     "node": ">=22"
