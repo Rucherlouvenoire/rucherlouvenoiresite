@@ -39,6 +39,7 @@ async function create(cred,fixture=null){
  // buildOrder impose une identité fictive et recalcule les prix côté serveur.
  const o=buildOrder(fixture?{payment:'bank',fulfillment:fixture.fulfillment,cart:fixture.cart}:{payment:'bank',fulfillment:'pickup',cart:{'printemps:500':1}},s);
  if(fixture&&(!allowedCard(o.quote,s)||fixture.expectedTotal!==o.quote.totalCents))throw Error('Montant ou mode de livraison à vérifier.');
+ if(fixture&&Object.hasOwn(fixture,'expectedMarketDate')&&fixture.expectedMarketDate!==o.quote.marketDate)throw Error('Date du marché modifiée : actualisez votre panier.');
  o.payment='card';o.status='AWAITING_CARD';o.sandbox=true;o.checkoutMerchant=cred.merchant;
  await saveOrder(o);
  try{
@@ -67,7 +68,7 @@ async function verify(ref,cred,source='sumup-sandbox-api',expectedCheckoutId=nul
   const data=await sumup('/'+encodeURIComponent(o.checkoutId),'GET',null,cred);
   if(!validDetails(data,o,cred.merchant))throw Error('Vérification refusée : identifiant, référence, marchand, devise ou montant différent.');
   if(data.status==='PAID'){
-   o.status='PAID';o.paidAt=now();o.updatedAt=now();o.history.push({status:'PAID',at:now(),source});await saveOrder(o);await sendPaidEmails(o);
+   o.status='PAID';delete o.archivedAt;o.paidAt=now();o.updatedAt=now();o.history.push({status:'PAID',at:now(),source});await saveOrder(o);await sendPaidEmails(o);
   }else if(['FAILED','EXPIRED'].includes(data.status)){o.status=data.status;o.updatedAt=now();await saveOrder(o);}
   return {reference:o.id,status:o.status,sumupStatus:data.status,notification:o.emailStatus,source:o.history.find(x=>x.status==='PAID')?.source};
  }finally{await store.delete(lock);}
@@ -77,6 +78,7 @@ async function cartOrder(b,cred){
  if(b.payment==='card')return create(cred,b);
  const s=await getSettings(),o=buildOrder({payment:b.payment,fulfillment:b.fulfillment,cart:b.cart},s);
  if(o.quote.totalCents!==b.expectedTotal)throw Error('Montant modifié : actualisez votre panier.');
+ if(Object.hasOwn(b,'expectedMarketDate')&&b.expectedMarketDate!==o.quote.marketDate)throw Error('Date du marché modifiée : actualisez votre panier.');
  await saveOrder(o);await sendRequestEmails(o);
  return {reference:o.id,token:o.token,status:o.status,totalCents:o.quote.totalCents,notification:o.requestEmailStatus};
 }
@@ -108,5 +110,5 @@ export default withLambda(async(event)=>{
  if(!safe())return json(409,{error:'Test bloqué : environnement de test, commandes de test activées et paiements automatiques réels désactivés requis.'});
  if(event.httpMethod==='GET')return {statusCode:200,headers:{...headers,'Content-Type':'text/html; charset=utf-8'},body:page};
  if(event.httpMethod!=='POST')return json(405,{error:'Méthode refusée'});
- try{if((event.body||'').length>2000)return json(400,{error:'Requête invalide.'});const b=JSON.parse(event.body||'{}');if(event.queryStringParameters?.webhook==='1'||typeof b.event_type==='string')return await webhook(b);if(!await authorized(event))return json(403,{error:'Accès réservé à l’administrateur.'});const cred=credentials();if(b.action==='create')return json(200,await create(cred));if(b.action==='cart-order')return json(200,await cartOrder(b,cred));if(b.action==='verify')return json(200,await readStatus(b.reference,cred));return json(400,{error:'Action inconnue.'});}catch(e){console.error('Test SumUp Sandbox:',e.message);return json(502,{error:e.message||'Test indisponible.'});}
+ try{if((event.body||'').length>2000)return json(400,{error:'Requête invalide.'});const b=JSON.parse(event.body||'{}');if(event.queryStringParameters?.webhook==='1'||typeof b.event_type==='string')return await webhook(b);if(!await authorized(event))return json(403,{error:'Accès réservé à l’administrateur.'});const cred=credentials();if(b.action==='create')return json(200,await create(cred));if(b.action==='cart-order')return json(200,await cartOrder(b,cred));if(b.action==='verify')return json(200,await readStatus(b.reference,cred));if(b.action==='replay-webhook'){const o=await getOrder(b.reference);if(!o||o.test!==true||o.sandbox!==true||o.status!=='PAID'||o.checkoutMerchant!==cred.merchant||!o.checkoutId)throw Error('Seul un paiement Sandbox déjà confirmé peut être rejoué.');const result=await webhook({event_type:'CHECKOUT_STATUS_CHANGED',id:o.checkoutId});if(result.statusCode!==204)throw Error('Relecture du webhook non confirmée.');return json(200,{ok:true,...await readStatus(o.id,cred)});}return json(400,{error:'Action inconnue.'});}catch(e){console.error('Test SumUp Sandbox:',e.message);return json(502,{error:e.message||'Test indisponible.'});}
 });

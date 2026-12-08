@@ -19,6 +19,7 @@ async function verifiedIdentityUser(event){
  return await response.json();
 }
 const submitted=s=>['SUBMITTED','SENT'].includes(s);
+const archivable=o=>o.payment==='card'&&['AWAITING_CARD','FAILED','EXPIRED','CANCELLED','ERROR'].includes(o.status);
 const pending=s=>['AWAITING_BANK','AWAITING_CASH','QUOTE_REQUIRED'].includes(s);
 async function withOrderLock(ref,fn){
  const initial=await getOrder(ref);
@@ -42,13 +43,18 @@ export default withLambda(async(event)=>{
    const rows=await store.list({prefix:'order/'});
    for(const row of rows.blobs.slice(0,100)){const o=await store.get(row.key,{type:'json'});if(o?.test===true)orders.push(adminOrder(o));}
    orders.sort((a,b)=>b.createdAt.localeCompare(a.createdAt));
-   return json(200,{settings,orders:orders.slice(0,50),systemConfigured:enabled(),test:true});
+   return json(200,{settings,orders:orders.filter(o=>!o.archivedAt||o.status==='PAID').slice(0,50),archivedOrders:orders.filter(o=>o.archivedAt&&o.status!=='PAID').slice(0,50),systemConfigured:enabled(),test:true});
   }
   if(event.httpMethod!=='POST')return json(405,{error:'Méthode refusée'});
   const b=inJSON(event);
   if(b.action==='save-settings'){
    const old=await getSettings(), updated=cleanSettings({...b.settings,revision:old.revision+1});await setSettings(updated);return json(200,{ok:true,settings:updated});
   }
+  if(['archive-order','restore-order'].includes(b.action))return await withOrderLock(b.reference,async o=>{
+   if(b.action==='archive-order'){if(!archivable(o))return json(409,{error:'Seules les commandes carte non payées peuvent être archivées.'});o.archivedAt=o.archivedAt||now();}
+   else delete o.archivedAt;
+   o.updatedAt=now();await saveOrder(o);return json(200,{ok:true,order:adminOrder(o)});
+  });
   if(['resend-paid-mail','retry-request-notification','order-status'].includes(b.action)){
    if(!enabled())return json(409,{error:'Commandes de test désactivées'});
    return await withOrderLock(b.reference,async o=>{
