@@ -1,73 +1,73 @@
 import { withLambda } from '@netlify/aws-lambda-compat';
 import { getUser } from '@netlify/identity';
-import {json,bad,inJSON,getSettings,setSettings,ordersStore,getOrder,saveOrder,sendPaidEmails,adminOrder,now,enabled} from '../lib/rln-service.mjs';
+import {json,bad,inJSON,getSettings,setSettings,ordersStore,getOrder,saveOrder,sendPaidEmails,sendRequestEmails,adminOrder,now,enabled} from '../lib/rln-service.mjs';
 import {cleanSettings} from '../lib/rln-core.mjs';
-// Legacy Netlify Functions handler: Identity widget passes a bearer JWT.
-// Netlify verifies that token before exposing context.clientContext.user.
-// Never decode an unverified Authorization header or trust roles sent by the browser.
-function permitted(context){
- const user=context?.clientContext?.user;
- if(!user)return false;
- const email=String(user.email||'').trim().toLowerCase();
- const roles=user.app_metadata?.roles||user.appMetadata?.roles||user.roles||[];
+// Version de test : ne pas fusionner dans main.
+const safe=()=>process.env.RLN_ENVIRONMENT==='test'&&process.env.SUMUP_AUTO_PAYMENTS==='false';
+function permitted(user){
+ const email=String(user?.email||'').trim().toLowerCase();
+ const roles=user?.app_metadata?.roles||user?.roles||[];
  return !!process.env.RLN_ADMIN_EMAIL && email===process.env.RLN_ADMIN_EMAIL.trim().toLowerCase() && Array.isArray(roles)&&roles.includes('admin');
 }
-const handler=async (event, context)=>{
- try{
-  if(!permitted(context))return json(403,{error:'Accès réservé à l’administrateur du Rucher de la Louve Noire'});
-  if(event.httpMethod==='GET'){
-   const settings=await getSettings();
-   const rows=await ordersStore().list({prefix:'order/'});
-   const orders=[];
-   for(const row of rows.blobs.slice(0,100)){const o=await ordersStore().get(row.key,{type:'json'});if(o)orders.push(adminOrder(o));}
-   orders.sort((a,b)=>b.createdAt.localeCompare(a.createdAt));
-   return json(200,{settings,orders:orders.slice(0,50),systemConfigured:enabled()});
-  }
-  if(event.httpMethod==='POST'){
-   const b=inJSON(event);
-   if(b.action==='save-settings'){
-     const old=await getSettings();const updated=cleanSettings({...b.settings,revision:old.revision+1});await setSettings(updated);return json(200,{ok:true,settings:updated});
-   }
-   if(b.action==='resend-paid-mail'){const o=await getOrder(b.reference);if(!o||o.status!=='PAID')return json(409,{error:'Commande non payée'});o.emailStatus='NOT_SENT';await sendPaidEmails(o);return json(200,{ok:o.emailStatus==='SENT',order:adminOrder(o)});}
-   if(b.action==='order-status'){
-     const o=await getOrder(b.reference);if(!o)return json(404,{error:'Commande introuvable'});
-     if(!['PAID','CANCELLED'].includes(b.status))return json(400,{error:'Statut interdit'});
-     if(b.status==='PAID'){
-       if(o.payment==='card')return json(400,{error:'Le paiement par carte ne peut être confirmé que par l’API SumUp'});
-       if(!['AWAITING_BANK','AWAITING_CASH'].includes(o.status))return json(409,{error:'Commande non éligible à cette confirmation'});
-     }
-     if(b.status==='CANCELLED'&&o.status==='PAID')return json(409,{error:'Remboursement à traiter séparément'});
-     o.status=b.status;o.updatedAt=now();o.history.push({status:b.status,at:now(),source:'admin'});await saveOrder(o);
-     if(b.status==='PAID')await sendPaidEmails(o);
-     return json(200,{ok:true,order:adminOrder(o)});
-   }
-   return json(400,{error:'Action inconnue'});
-  }
-  return json(405,{error:'Méthode refusée'});
- }catch(err){console.error('admin',err.message);return bad(err,500)}
-};
-
-// v2 runtime provides automatic Netlify Blobs context. Authentication is
-// evaluated by Netlify Identity, not by decoding client-supplied JWTs.
-// Legacy identity-widget sends Authorization: Bearer rather than the nf_jwt cookie.
-// Verify that bearer with this SITE's real Netlify Identity API when needed.
-// Never trust JWT claims decoded only in the browser or by an unverified parser.
-async function verifiedIdentityUser(event) {
-  const sessionUser = await getUser();
-  if (sessionUser) return { email: sessionUser.email, app_metadata: { roles: sessionUser.roles || [] } };
-  const header = event.headers?.authorization || event.headers?.Authorization || '';
-  if (!/^Bearer [a-zA-Z0-9._~+/-]+={0,2}$/.test(header)) return null;
-  const response = await fetch('https://rucher-louve-noire-site.netlify.app/.netlify/identity/user', {
-    method: 'GET', headers: { Authorization: header }, redirect: 'error', signal: AbortSignal.timeout(7000),
-  });
-  if (!response.ok) return null;
-  const user = await response.json();
-  if (!user || typeof user.email !== 'string' || !Array.isArray(user.app_metadata?.roles)) return null;
-  return { email: user.email, app_metadata: { roles: user.app_metadata.roles } };
+async function verifiedIdentityUser(event){
+ const sessionUser=await getUser();
+ if(sessionUser)return {email:sessionUser.email,roles:sessionUser.roles||[]};
+ const header=event.headers?.authorization||event.headers?.Authorization||'';
+ if(!/^Bearer [a-zA-Z0-9._~+/-]+={0,2}$/.test(header))return null;
+ const response=await fetch('https://rucher-louve-noire-site.netlify.app/.netlify/identity/user',{method:'GET',headers:{Authorization:header},redirect:'error',signal:AbortSignal.timeout(7000)});
+ if(!response.ok)return null;
+ return await response.json();
 }
-export default withLambda(async (event, context) => {
-  let trustedUser = null;
-  try { trustedUser = await verifiedIdentityUser(event); }
-  catch (error) { console.error('Echec verification Netlify Identity', error.message); }
-  return handler(event, { ...context, clientContext: { user: trustedUser } });
+const submitted=s=>['SUBMITTED','SENT'].includes(s);
+const pending=s=>['AWAITING_BANK','AWAITING_CASH','QUOTE_REQUIRED'].includes(s);
+async function withOrderLock(ref,fn){
+ const initial=await getOrder(ref);
+ if(!initial||initial.test!==true)return json(404,{error:'Commande de test introuvable'});
+ const store=ordersStore(), key='sandbox-lock/'+initial.id;
+ const claim=await store.setJSON(key,{createdAt:now()},{onlyIfNew:true});
+ if(!claim.modified)return json(409,{error:'Une opération est déjà en cours pour cette commande.'});
+ try{
+  const o=await getOrder(ref);
+  if(!o||o.test!==true)return json(404,{error:'Commande de test introuvable'});
+  return await fn(o);
+ }finally{await store.delete(key);}
+}
+export default withLambda(async(event)=>{
+ if(!safe())return json(409,{error:'Administration de test uniquement.'});
+ try{
+  let user=null;try{user=await verifiedIdentityUser(event);}catch(e){console.error('Identity',e.message);}
+  if(!permitted(user))return json(403,{error:'Accès réservé à l’administrateur du Rucher de la Louve Noire'});
+  if(event.httpMethod==='GET'){
+   const settings=await getSettings(), store=ordersStore(), orders=[];
+   const rows=await store.list({prefix:'order/'});
+   for(const row of rows.blobs.slice(0,100)){const o=await store.get(row.key,{type:'json'});if(o?.test===true)orders.push(adminOrder(o));}
+   orders.sort((a,b)=>b.createdAt.localeCompare(a.createdAt));
+   return json(200,{settings,orders:orders.slice(0,50),systemConfigured:enabled(),test:true});
+  }
+  if(event.httpMethod!=='POST')return json(405,{error:'Méthode refusée'});
+  const b=inJSON(event);
+  if(b.action==='save-settings'){
+   const old=await getSettings(), updated=cleanSettings({...b.settings,revision:old.revision+1});await setSettings(updated);return json(200,{ok:true,settings:updated});
+  }
+  if(['resend-paid-mail','retry-request-notification','order-status'].includes(b.action)){
+   if(!enabled())return json(409,{error:'Commandes de test désactivées'});
+   return await withOrderLock(b.reference,async o=>{
+    if(b.action==='resend-paid-mail'){
+     if(o.status!=='PAID')return json(409,{error:'Commande non payée'});
+     if(submitted(o.emailStatus))return json(200,{ok:true,alreadySubmitted:true,order:adminOrder(o)});
+     await sendPaidEmails(o);return json(200,{ok:submitted(o.emailStatus),order:adminOrder(o)});
+    }
+    if(b.action==='retry-request-notification'){
+     if(!pending(o.status))return json(409,{error:'Demande non éligible'});
+     if(submitted(o.requestEmailStatus))return json(200,{ok:true,alreadySubmitted:true,order:adminOrder(o)});
+     await sendRequestEmails(o);return json(200,{ok:submitted(o.requestEmailStatus),order:adminOrder(o)});
+    }
+    if(b.status!=='PAID')return json(400,{error:'Seule la confirmation de paiement manuel est autorisée dans cette interface de test'});
+    if(!['bank','cash'].includes(o.payment)||!['AWAITING_BANK','AWAITING_CASH'].includes(o.status))return json(409,{error:'Paiement non éligible à une confirmation manuelle'});
+    o.status='PAID';o.paidAt=now();o.updatedAt=now();o.history.push({status:'PAID',at:now(),source:'admin-test'});await saveOrder(o);await sendPaidEmails(o);
+    return json(200,{ok:true,order:adminOrder(o)});
+   });
+  }
+  return json(400,{error:'Action inconnue'});
+ }catch(err){console.error('admin test',err.message);return bad(err,500);}
 });
