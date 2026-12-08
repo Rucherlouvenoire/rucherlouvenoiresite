@@ -1,6 +1,6 @@
 import { withLambda } from '@netlify/aws-lambda-compat';
 import { getUser } from '@netlify/identity';
-import { getSettings, buildOrder, saveOrder, getOrder, sendPaidEmails, now, enabled } from '../lib/rln-service.mjs';
+import { getSettings, buildOrder, saveOrder, getOrder, sendPaidEmails, now, enabled, ordersStore } from '../lib/rln-service.mjs';
 
 // Diagnostic temporaire : aucune clé de production, aucun numéro de carte traité ici.
 const preview='https://deploy-preview-2--rucher-louve-noire-site.netlify.app';
@@ -40,32 +40,63 @@ async function create(cred){
  o.payment='card';o.status='AWAITING_CARD';o.sandbox=true;o.checkoutMerchant=cred.merchant;
  await saveOrder(o);
  try{
-  const data=await sumup('','POST',{checkout_reference:o.id,amount:o.quote.totalCents/100,currency:'EUR',merchant_code:cred.merchant,description:'TEST SANDBOX RLN — aucun encaissement réel',hosted_checkout:{enabled:true},redirect_url:preview+route+'?ref='+encodeURIComponent(o.id)},cred);
+  const data=await sumup('','POST',{checkout_reference:o.id,amount:o.quote.totalCents/100,currency:'EUR',merchant_code:cred.merchant,description:'TEST SANDBOX RLN — aucun encaissement réel',hosted_checkout:{enabled:true},return_url:preview+route+'?webhook=1',redirect_url:preview+route+'?ref='+encodeURIComponent(o.id)},cred);
   if(typeof data.id!=='string'||!data.id)throw Error('Identifiant de paiement manquant.');
   o.checkoutId=data.id;
   if(!validDetails(data,o,cred.merchant))throw Error('La réponse SumUp ne correspond pas à la commande fictive.');
-  o.checkoutUrl=checkoutLink(data.hosted_checkout_url);o.updatedAt=now();await saveOrder(o);
+  o.checkoutUrl=checkoutLink(data.hosted_checkout_url);o.webhookTest=true;o.updatedAt=now();await saveOrder(o);
+  await ordersStore().setJSON('sandbox-checkout/'+o.checkoutId,{reference:o.id});
   return {reference:o.id,url:o.checkoutUrl,status:o.status,totalCents:o.quote.totalCents};
  }catch(e){o.status='ERROR';o.updatedAt=now();await saveOrder(o);throw e;}
 }
-async function verify(ref,cred){
- const o=await getOrder(ref);
+// A conditional write prevents concurrent webhook/manual checks from sending duplicate mail.
+async function verify(ref,cred,source='sumup-sandbox-api',expectedCheckoutId=null){
+ const store=ordersStore();
+ let o=await getOrder(ref);
  if(!o||o.test!==true||o.sandbox!==true||o.payment!=='card'||o.checkoutMerchant!==cred.merchant||!o.checkoutId)throw Error('Commande Sandbox introuvable.');
- if(o.status==='PAID')return {reference:o.id,status:o.status,notification:o.emailStatus,alreadyPaid:true};
- if(o.status!=='AWAITING_CARD')return {reference:o.id,status:o.status,notification:o.emailStatus};
- const data=await sumup('/'+encodeURIComponent(o.checkoutId),'GET',null,cred);
- if(!validDetails(data,o,cred.merchant))throw Error('Vérification refusée : identifiant, référence, marchand, devise ou montant différent.');
- if(data.status==='PAID'){
-  o.status='PAID';o.paidAt=now();o.updatedAt=now();o.history.push({status:'PAID',at:now(),source:'sumup-sandbox-api'});await saveOrder(o);await sendPaidEmails(o);
- }else if(['FAILED','EXPIRED'].includes(data.status)){o.status=data.status;o.updatedAt=now();await saveOrder(o);}
- return {reference:o.id,status:o.status,sumupStatus:data.status,notification:o.emailStatus};
+ if(expectedCheckoutId&&o.checkoutId!==expectedCheckoutId)throw Error('Identifiant de paiement différent.');
+ const lock='sandbox-lock/'+o.id;
+ const claim=await store.setJSON(lock,{createdAt:now()},{onlyIfNew:true});
+ if(!claim.modified)throw Error('Vérification déjà en cours. Réessayer.');
+ try {
+  o=await getOrder(ref);
+  if(o.status==='PAID')return {reference:o.id,status:o.status,notification:o.emailStatus,alreadyPaid:true,source:o.history.find(x=>x.status==='PAID')?.source};
+  if(o.status!=='AWAITING_CARD')return {reference:o.id,status:o.status,notification:o.emailStatus};
+  const data=await sumup('/'+encodeURIComponent(o.checkoutId),'GET',null,cred);
+  if(!validDetails(data,o,cred.merchant))throw Error('Vérification refusée : identifiant, référence, marchand, devise ou montant différent.');
+  if(data.status==='PAID'){
+   o.status='PAID';o.paidAt=now();o.updatedAt=now();o.history.push({status:'PAID',at:now(),source});await saveOrder(o);await sendPaidEmails(o);
+  }else if(['FAILED','EXPIRED'].includes(data.status)){o.status=data.status;o.updatedAt=now();await saveOrder(o);}
+  return {reference:o.id,status:o.status,sumupStatus:data.status,notification:o.emailStatus,source:o.history.find(x=>x.status==='PAID')?.source};
+ }finally{await store.delete(lock);}
 }
-const page=`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Test SumUp Sandbox — RLN</title><script src="https://identity.netlify.com/v1/netlify-identity-widget.js"></script><style>body{margin:0;background:#f6f3eb;color:#28362c;font:16px/1.6 system-ui}main{max-width:640px;margin:5vh auto;padding:24px}button,a.pay{display:block;background:#28362c;color:white;border:0;border-radius:5px;padding:12px 18px;font:inherit;margin:10px 0;text-decoration:none;width:fit-content}button:disabled{opacity:.5}#result{white-space:pre-wrap;overflow-wrap:anywhere}input{width:100%;padding:10px;box-sizing:border-box;font:inherit} [hidden]{display:none!important}</style></head><body><main><small>SUMUP SANDBOX — AUCUN ARGENT RÉEL</small><h1>Test du paiement par carte</h1><p>Commande fictive : un pot de printemps 500 g, retrait gratuit. Utilisez exclusivement une carte de test officielle SumUp. Ne saisissez jamais votre vraie carte.</p><button id="login">Me connecter</button><button id="create" disabled>Créer un paiement Sandbox</button><a id="pay" class="pay" hidden target="_blank" rel="noopener noreferrer">Ouvrir le paiement SumUp</a><label for="ref">Référence de commande fictive</label><input id="ref" readonly><button id="verify" disabled>Vérifier le statut auprès de SumUp</button><p id="result" role="status">Connexion administrateur requise.</p><p><a href="/admin.html">Retour à l’administration de test</a></p></main><script>
-(()=>{const $=id=>document.getElementById(id),w=window.netlifyIdentity,ref=$('ref'),result=$('result'),pay=$('pay');let busy=false;ref.value=new URLSearchParams(location.search).get('ref')||'';try{if(!ref.value)ref.value=sessionStorage.getItem('rln-sandbox-ref')||'';}catch{}if(!w){result.textContent='Module de connexion indisponible.';return;}function refresh(){const c=!!w.currentUser();$('login').hidden=c;$('create').disabled=!c||busy;$('verify').disabled=!c||busy||!ref.value;}w.on('init',refresh);w.on('login',()=>{w.close();refresh()});w.on('logout',refresh);$('login').onclick=()=>w.open('login');async function run(action){if(busy)return;busy=true;refresh();result.textContent='Vérification en cours…';try{const token=await w.refresh();if(!token)throw Error('Connexion requise.');const r=await fetch(location.pathname,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({action,reference:ref.value})});const d=await r.json();if(!r.ok)throw Error(d.error||'Échec HTTP');ref.value=d.reference;try{sessionStorage.setItem('rln-sandbox-ref',ref.value)}catch{}if(action==='create'){pay.href=d.url;pay.hidden=false;result.textContent='Paiement fictif créé : '+(d.totalCents/100).toFixed(2)+' EUR. Statut : '+d.status+'. Ouvrez la page SumUp.';}else{result.textContent='Statut : '+d.status+' | Notification : '+(d.notification||'NOT_SENT')+(d.alreadyPaid?' | Déjà confirmé.':'');if(d.status!=='AWAITING_CARD')pay.hidden=true;}}catch(e){result.textContent='Erreur : '+e.message;}finally{busy=false;refresh();}}$('create').onclick=()=>{pay.hidden=true;run('create')};$('verify').onclick=()=>run('verify');refresh();})();
+const empty=statusCode=>({statusCode,headers,body:''});
+async function webhook(b){
+ if(b.event_type!=='CHECKOUT_STATUS_CHANGED')return empty(204);
+ if(typeof b.id!=='string'||!/^[-a-zA-Z0-9_]{1,100}$/.test(b.id))return empty(400);
+ const row=await ordersStore().get('sandbox-checkout/'+b.id,{type:'json'});
+ // The checkout may send an event before the creation function has persisted the mapping.
+ if(!row)return empty(503);
+ try{
+  const o=await getOrder(row.reference);
+  if(!o||o.webhookTest!==true||o.checkoutId!==b.id)return empty(503);
+  await verify(row.reference,credentials(),'sumup-sandbox-webhook',b.id);
+  console.info('Webhook Sandbox vérifié',row.reference);
+  return empty(204);
+ }catch(e){console.error('Webhook Sandbox',e.message);return empty(503);}
+}
+// Read only: deliberately no call to SumUp and no status change.
+async function readStatus(ref,cred){
+ const o=await getOrder(ref);
+ if(!o||o.test!==true||o.sandbox!==true||o.payment!=='card'||o.checkoutMerchant!==cred.merchant)throw Error('Commande Sandbox introuvable.');
+ return {reference:o.id,status:o.status,notification:o.emailStatus,source:o.history.find(x=>x.status==='PAID')?.source||null};
+}
+const page=`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Test SumUp Sandbox — RLN</title><script src="https://identity.netlify.com/v1/netlify-identity-widget.js"></script><style>body{margin:0;background:#f6f3eb;color:#28362c;font:16px/1.6 system-ui}main{max-width:640px;margin:5vh auto;padding:24px}button,a.pay{display:block;background:#28362c;color:white;border:0;border-radius:5px;padding:12px 18px;font:inherit;margin:10px 0;text-decoration:none;width:fit-content}button:disabled{opacity:.5}#result{white-space:pre-wrap;overflow-wrap:anywhere}input{width:100%;padding:10px;box-sizing:border-box;font:inherit} [hidden]{display:none!important}</style></head><body><main><small>SUMUP SANDBOX — AUCUN ARGENT RÉEL</small><h1>Test du paiement par carte</h1><p>Commande fictive : un pot de printemps 500 g, retrait gratuit. Utilisez exclusivement une carte de test officielle SumUp. Ne saisissez jamais votre vraie carte.</p><button id="login">Me connecter</button><button id="create" disabled>Créer un paiement Sandbox</button><a id="pay" class="pay" hidden target="_blank" rel="noopener noreferrer">Ouvrir le paiement SumUp</a><label for="ref">Référence de commande fictive</label><input id="ref" readonly><button id="verify" disabled>Consulter le statut enregistré (sans vérification manuelle)</button><p id="result" role="status">Connexion administrateur requise.</p><p><a href="/admin.html">Retour à l’administration de test</a></p></main><script>
+(()=>{const $=id=>document.getElementById(id),w=window.netlifyIdentity,ref=$('ref'),result=$('result'),pay=$('pay');let busy=false;ref.value=new URLSearchParams(location.search).get('ref')||'';try{if(!ref.value)ref.value=sessionStorage.getItem('rln-sandbox-ref')||'';}catch{}if(!w){result.textContent='Module de connexion indisponible.';return;}function refresh(){const c=!!w.currentUser();$('login').hidden=c;$('create').disabled=!c||busy;$('verify').disabled=!c||busy||!ref.value;}w.on('init',refresh);w.on('login',()=>{w.close();refresh()});w.on('logout',refresh);$('login').onclick=()=>w.open('login');async function run(action){if(busy)return;busy=true;refresh();result.textContent='Vérification en cours…';try{const token=await w.refresh();if(!token)throw Error('Connexion requise.');const r=await fetch(location.pathname,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({action,reference:ref.value})});const d=await r.json();if(!r.ok)throw Error(d.error||'Échec HTTP');ref.value=d.reference;try{sessionStorage.setItem('rln-sandbox-ref',ref.value)}catch{}if(action==='create'){pay.href=d.url;pay.hidden=false;result.textContent='Paiement fictif créé : '+(d.totalCents/100).toFixed(2)+' EUR. Statut : '+d.status+'. Ouvrez la page SumUp.';}else{result.textContent='Statut : '+d.status+' | Notification : '+(d.notification||'NOT_SENT')+(d.source?' | Source : '+d.source:'');if(d.status!=='AWAITING_CARD')pay.hidden=true;}}catch(e){result.textContent='Erreur : '+e.message;}finally{busy=false;refresh();}}$('create').onclick=()=>{pay.hidden=true;run('create')};$('verify').onclick=()=>run('verify');refresh();})();
 </script></body></html>`;
 export default withLambda(async(event)=>{
  if(!safe())return json(409,{error:'Test bloqué : environnement de test, commandes de test activées et paiements automatiques réels désactivés requis.'});
  if(event.httpMethod==='GET')return {statusCode:200,headers:{...headers,'Content-Type':'text/html; charset=utf-8'},body:page};
  if(event.httpMethod!=='POST')return json(405,{error:'Méthode refusée'});
- try{if(!await authorized(event))return json(403,{error:'Accès réservé à l’administrateur.'});const cred=credentials();if((event.body||'').length>1000)return json(400,{error:'Requête invalide.'});const b=JSON.parse(event.body||'{}');if(b.action==='create')return json(200,await create(cred));if(b.action==='verify')return json(200,await verify(b.reference,cred));return json(400,{error:'Action inconnue.'});}catch(e){console.error('Test SumUp Sandbox:',e.message);return json(502,{error:e.message||'Test indisponible.'});}
+ try{if((event.body||'').length>2000)return json(400,{error:'Requête invalide.'});const b=JSON.parse(event.body||'{}');if(event.queryStringParameters?.webhook==='1'||typeof b.event_type==='string')return await webhook(b);if(!await authorized(event))return json(403,{error:'Accès réservé à l’administrateur.'});const cred=credentials();if(b.action==='create')return json(200,await create(cred));if(b.action==='verify')return json(200,await readStatus(b.reference,cred));return json(400,{error:'Action inconnue.'});}catch(e){console.error('Test SumUp Sandbox:',e.message);return json(502,{error:e.message||'Test indisponible.'});}
 });
