@@ -1,8 +1,9 @@
 import { withLambda } from '@netlify/aws-lambda-compat';
 import { getUser } from '@netlify/identity';
-import { getSettings, buildOrder, saveOrder, getOrder, sendPaidEmails, now, enabled, ordersStore } from '../lib/rln-service.mjs';
+import { getSettings, buildOrder, saveOrder, getOrder, sendPaidEmails, sendRequestEmails, now, enabled, ordersStore } from '../lib/rln-service.mjs';
 
 // Diagnostic temporaire : aucune clé de production, aucun numéro de carte traité ici.
+import { allowedCard } from '../lib/rln-core.mjs';
 const preview='https://deploy-preview-2--rucher-louve-noire-site.netlify.app';
 const route='/.netlify/functions/rln-sumup-sandbox-test';
 const identity='https://rucher-louve-noire-site.netlify.app/.netlify/identity/user';
@@ -33,20 +34,21 @@ function validDetails(data,o,merchant){
  return data&&data.id===o.checkoutId&&data.checkout_reference===o.id&&data.merchant_code===merchant&&data.currency==='EUR'&&typeof data.amount==='number'&&Number.isFinite(data.amount)&&Math.abs(data.amount*100-o.quote.totalCents)<1e-6;
 }
 function checkoutLink(url){const u=new URL(url);if(u.protocol!=='https:'||u.hostname!=='checkout.sumup.com'||u.username||u.password||u.port)throw Error('Adresse de paiement SumUp inattendue.');return u.href;}
-async function create(cred){
+async function create(cred,fixture=null){
  const s=await getSettings();
  // buildOrder impose une identité fictive et recalcule les prix côté serveur.
- const o=buildOrder({payment:'bank',fulfillment:'pickup',cart:{'printemps:500':1}},s);
+ const o=buildOrder(fixture?{payment:'bank',fulfillment:fixture.fulfillment,cart:fixture.cart}:{payment:'bank',fulfillment:'pickup',cart:{'printemps:500':1}},s);
+ if(fixture&&(!allowedCard(o.quote,s)||fixture.expectedTotal!==o.quote.totalCents))throw Error('Montant ou mode de livraison à vérifier.');
  o.payment='card';o.status='AWAITING_CARD';o.sandbox=true;o.checkoutMerchant=cred.merchant;
  await saveOrder(o);
  try{
-  const data=await sumup('','POST',{checkout_reference:o.id,amount:o.quote.totalCents/100,currency:'EUR',merchant_code:cred.merchant,description:'TEST SANDBOX RLN — aucun encaissement réel',hosted_checkout:{enabled:true},return_url:preview+route+'?webhook=1',redirect_url:preview+route+'?ref='+encodeURIComponent(o.id)},cred);
+  const data=await sumup('','POST',{checkout_reference:o.id,amount:o.quote.totalCents/100,currency:'EUR',merchant_code:cred.merchant,description:'TEST SANDBOX RLN — aucun encaissement réel',hosted_checkout:{enabled:true},return_url:preview+route+'?webhook=1',redirect_url:preview+(fixture?'/paiement-test.html':route)+'?ref='+encodeURIComponent(o.id)},cred);
   if(typeof data.id!=='string'||!data.id)throw Error('Identifiant de paiement manquant.');
   o.checkoutId=data.id;
   if(!validDetails(data,o,cred.merchant))throw Error('La réponse SumUp ne correspond pas à la commande fictive.');
   o.checkoutUrl=checkoutLink(data.hosted_checkout_url);o.webhookTest=true;o.updatedAt=now();await saveOrder(o);
   await ordersStore().setJSON('sandbox-checkout/'+o.checkoutId,{reference:o.id});
-  return {reference:o.id,url:o.checkoutUrl,status:o.status,totalCents:o.quote.totalCents};
+  return {reference:o.id,token:o.token,url:o.checkoutUrl,checkoutUrl:o.checkoutUrl,status:o.status,totalCents:o.quote.totalCents};
  }catch(e){o.status='ERROR';o.updatedAt=now();await saveOrder(o);throw e;}
 }
 // A conditional write prevents concurrent webhook/manual checks from sending duplicate mail.
@@ -69,6 +71,14 @@ async function verify(ref,cred,source='sumup-sandbox-api',expectedCheckoutId=nul
   }else if(['FAILED','EXPIRED'].includes(data.status)){o.status=data.status;o.updatedAt=now();await saveOrder(o);}
   return {reference:o.id,status:o.status,sumupStatus:data.status,notification:o.emailStatus,source:o.history.find(x=>x.status==='PAID')?.source};
  }finally{await store.delete(lock);}
+}
+async function cartOrder(b,cred){
+ if(b.accepted!==true||!['bank','cash','card'].includes(b.payment))throw Error('Commande de recette invalide.');
+ if(b.payment==='card')return create(cred,b);
+ const s=await getSettings(),o=buildOrder({payment:b.payment,fulfillment:b.fulfillment,cart:b.cart},s);
+ if(o.quote.totalCents!==b.expectedTotal)throw Error('Montant modifié : actualisez votre panier.');
+ await saveOrder(o);await sendRequestEmails(o);
+ return {reference:o.id,token:o.token,status:o.status,totalCents:o.quote.totalCents,notification:o.requestEmailStatus};
 }
 const empty=statusCode=>({statusCode,headers,body:''});
 async function webhook(b){
@@ -98,5 +108,5 @@ export default withLambda(async(event)=>{
  if(!safe())return json(409,{error:'Test bloqué : environnement de test, commandes de test activées et paiements automatiques réels désactivés requis.'});
  if(event.httpMethod==='GET')return {statusCode:200,headers:{...headers,'Content-Type':'text/html; charset=utf-8'},body:page};
  if(event.httpMethod!=='POST')return json(405,{error:'Méthode refusée'});
- try{if((event.body||'').length>2000)return json(400,{error:'Requête invalide.'});const b=JSON.parse(event.body||'{}');if(event.queryStringParameters?.webhook==='1'||typeof b.event_type==='string')return await webhook(b);if(!await authorized(event))return json(403,{error:'Accès réservé à l’administrateur.'});const cred=credentials();if(b.action==='create')return json(200,await create(cred));if(b.action==='verify')return json(200,await readStatus(b.reference,cred));return json(400,{error:'Action inconnue.'});}catch(e){console.error('Test SumUp Sandbox:',e.message);return json(502,{error:e.message||'Test indisponible.'});}
+ try{if((event.body||'').length>2000)return json(400,{error:'Requête invalide.'});const b=JSON.parse(event.body||'{}');if(event.queryStringParameters?.webhook==='1'||typeof b.event_type==='string')return await webhook(b);if(!await authorized(event))return json(403,{error:'Accès réservé à l’administrateur.'});const cred=credentials();if(b.action==='create')return json(200,await create(cred));if(b.action==='cart-order')return json(200,await cartOrder(b,cred));if(b.action==='verify')return json(200,await readStatus(b.reference,cred));return json(400,{error:'Action inconnue.'});}catch(e){console.error('Test SumUp Sandbox:',e.message);return json(502,{error:e.message||'Test indisponible.'});}
 });
