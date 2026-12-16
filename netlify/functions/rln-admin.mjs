@@ -17,7 +17,7 @@ async function verifiedIdentityUser(event){
  return await response.json();
 }
 const submitted=s=>['SUBMITTED','SENT'].includes(s);
-const archivable=o=>o.payment==='card'&&['AWAITING_CARD','FAILED','EXPIRED','CANCELLED','ERROR'].includes(o.status);
+const archivable=o=>(o.payment==='bank'&&o.status==='CANCELLED')||o.payment==='card'&&['AWAITING_CARD','FAILED','EXPIRED','CANCELLED','ERROR'].includes(o.status);
 const pending=s=>['AWAITING_BANK','AWAITING_CASH','QUOTE_REQUIRED'].includes(s);
 async function withOrderLock(ref,fn){
  const initial=await getOrder(ref);
@@ -49,7 +49,7 @@ export default withLambda(async(event)=>{
    const old=await getSettings(), updated=cleanSettings({...b.settings,revision:old.revision+1});await setSettings(updated);return json(200,{ok:true,settings:updated});
   }
   if(['archive-order','restore-order'].includes(b.action))return await withOrderLock(b.reference,async o=>{
-   if(b.action==='archive-order'){if(!archivable(o))return json(409,{error:'Seules les commandes carte non payées peuvent être archivées.'});o.archivedAt=o.archivedAt||now();}
+   if(b.action==='archive-order'){if(!archivable(o))return json(409,{error:'Seules les commandes par carte non payées ou par virement annulées peuvent être archivées.'});o.archivedAt=o.archivedAt||now();}
    else delete o.archivedAt;
    o.updatedAt=now();await saveOrder(o);return json(200,{ok:true,order:adminOrder(o)});
   });
@@ -66,7 +66,10 @@ export default withLambda(async(event)=>{
      if(submitted(o.requestEmailStatus))return json(200,{ok:true,alreadySubmitted:true,order:adminOrder(o)});
      await sendRequestEmails(o);return json(200,{ok:submitted(o.requestEmailStatus),order:adminOrder(o)});
     }
-    if(b.status==='CANCELLED'&&o.status!=='PAID'){o.status='CANCELLED';o.updatedAt=now();o.history.push({status:'CANCELLED',at:now(),source:'admin'});await saveOrder(o);return json(200,{ok:true,order:adminOrder(o)});}
+    if(b.status==='CANCELLED'){
+     if(o.payment!=='bank'||!['AWAITING_BANK','QUOTE_REQUIRED'].includes(o.status)||o.archivedAt)
+      return json(409,{error:'Seule une demande de virement encore en attente peut être annulée.'});
+     o.status='CANCELLED';o.updatedAt=now();o.history.push({status:'CANCELLED',at:now(),source:'admin'});await saveOrder(o);return json(200,{ok:true,order:adminOrder(o)});}
     if(b.status!=='PAID')return json(400,{error:'Seule la confirmation de paiement manuel est autorisée dans cette interface'});
     if(!['bank','cash'].includes(o.payment)||!['AWAITING_BANK','AWAITING_CASH'].includes(o.status))return json(409,{error:'Paiement non éligible à une confirmation manuelle'});
     o.status='PAID';o.paidAt=now();o.updatedAt=now();o.history.push({status:'PAID',at:now(),source:'admin'});await saveOrder(o);await sendPaidEmails(o);
