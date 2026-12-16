@@ -58,12 +58,32 @@ async function sendOrderMail(order, kind, recipient, ...message){
 }
 const eur=n=>(n/100).toLocaleString('fr-FR',{style:'currency',currency:'EUR'});
 function formatLines(o){return Object.entries(o.cart).map(([k,v])=>`  ${k} × ${v}`).join('\n');}
+function requestInstructions(o){
+ if(o.payment!=='bank')return "Je vous contacterai pour la suite de votre commande.";
+ if(o.quote.needsQuote||o.status==='QUOTE_REQUIRED')return "Je vous confirmerai les frais de livraison et le montant total avant tout virement. Merci d’attendre mes instructions.";
+ if(o.status!=='AWAITING_BANK'||!Number.isSafeInteger(o.quote.totalCents)||o.quote.totalCents<=0)return "Merci d’attendre ma confirmation avant tout règlement.";
+ const iban=(process.env.RLN_IBAN||'').replace(/\s/g,'').toUpperCase();
+ if(!/^IE\d{2}SUMU\d{14}$/.test(iban)||BigInt((iban.slice(4)+iban.slice(0,4)).replace(/[A-Z]/g,c=>String(c.charCodeAt(0)-55)))%97n!==1n){
+  console.warn('RLN_IBAN absent ou invalide : transmettre le RIB manuellement');
+  return "Je vous enverrai mes coordonnées bancaires séparément. Merci d’attendre ce message avant tout règlement.";
+ }
+ return [
+  'Paiement par virement bancaire',
+  'Montant à virer : '+eur(o.quote.totalCents),
+  'Titulaire : Vincent Cothenet',
+  'Banque : SumUp Limited',
+  'IBAN : '+iban.match(/.{1,4}/g).join(' '),
+  'BIC : SUMUIE22XXX',
+  'Référence à indiquer dans le libellé du virement : '+o.id,
+  '', 'Je confirmerai votre commande dès réception du virement.'
+ ].join('\n');
+}
 export async function sendRequestEmails(o){
  // This is an acknowledgment of a REQUEST, never a proof of payment.
  const summary=`Référence : ${o.id}\nClient : ${o.customer.name}\nEmail : ${o.customer.email}\nArticles :\n${formatLines(o)}\nStatut : ${o.status}\nTotal : ${o.quote.totalCents===null?'livraison à confirmer':eur(o.quote.totalCents)}\n`;
  try{
   await sendOrderMail(o,'request-merchant',merchantEmail(),`Nouvelle demande NON PAYÉE ${o.id}`,summary);
-  await sendOrderMail(o,'request-customer',o.customer.email,`Votre demande est enregistrée — ${o.id}`,`Bonjour ${o.customer.name},\n\nJ'ai reçu votre demande de commande au Rucher de la Louve Noire. Elle n'est pas encore confirmée comme payée.\n\n${summary}\nJe vous contacterai pour la suite, les coordonnées de virement le cas échéant, ou le devis de livraison nécessaire. Ne procédez à aucun règlement Bitcoin sans avoir reçu mes instructions personnelles.\n\nVincent Cothenet`);
+  await sendOrderMail(o,'request-customer',o.customer.email,`Votre demande est enregistrée — ${o.id}`,`Bonjour ${o.customer.name},\n\nJ'ai reçu votre demande de commande au Rucher de la Louve Noire. Elle n'est pas encore confirmée comme payée.\n\n${summary}\n${requestInstructions(o)}\n\nVincent Cothenet`);
   o.requestEmailStatus='SENT';
  }catch(err){console.error('Emails demande en attente',o.id,err.message);o.requestEmailStatus='ERROR'}
  o.updatedAt=now();await saveOrder(o);return o;
@@ -129,3 +149,4 @@ async function verifyCheckout(o){
 }
 export function publicOrderStatus(o){return {reference:o.id,status:o.status,updatedAt:o.updatedAt,paymentMethod:o.payment,mailSent:o.emailStatus==='SENT'};}
 export function adminOrder(o){const {token,...safe}=o;return safe;}
+
