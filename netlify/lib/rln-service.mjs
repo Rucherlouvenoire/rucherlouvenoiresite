@@ -16,6 +16,27 @@ export async function getSettings(){let data=await settingsStore().get('settings
 export async function setSettings(s){await settingsStore().setJSON('settings',cleanSettings(s));}
 export const now=()=>new Date().toISOString();
 export const makeId=()=>`RLN-${randomUUID()}`;
+// Display numbers are permanent reservations. Never use them as access tokens
+// or as replacements for the UUID used by SumUp and the order store.
+const parisYear=new Intl.DateTimeFormat('fr-FR',{year:'numeric',timeZone:'Europe/Paris'});
+export const displayRef=o=>o.orderNumber||o.id;
+export async function reserveNumber(o){
+ const year=parisYear.format(new Date(o.createdAt));
+ const store=ordersStore(), prefix='number/'+year+'/';
+ const {blobs}=await store.list({prefix});
+ // Listing is just a starting point. Only an atomic creation grants a number.
+ let next=1;
+ for(const {key} of blobs){
+  const n=Number(key.slice(prefix.length));
+  if(Number.isSafeInteger(n)&&n>=next)next=n+1;
+ }
+ for(let attempt=0;attempt<64;attempt++,next++){
+  const suffix=String(next).padStart(3,'0');
+  const result=await store.setJSON(prefix+suffix,{id:o.id},{onlyIfNew:true});
+  if(result.modified===true)return 'RLN-'+year+'-'+suffix;
+ }
+ throw Error('Numérotation temporairement indisponible. Merci de réessayer.');
+}
 export const makeToken=()=>randomBytes(32).toString('hex');
 export function checkToken(input,stored){if(typeof input!=='string'||typeof stored!=='string'||input.length!==stored.length)return false;return timingSafeEqual(Buffer.from(input),Buffer.from(stored));}
 export async function getOrder(id){if(!/^RLN-[0-9a-f-]{36}$/i.test(id||''))return null;return await ordersStore().get(`order/${id}`,{type:'json'});}
@@ -74,16 +95,16 @@ function requestInstructions(o){
   'Banque : SumUp Limited',
   'IBAN : '+iban.match(/.{1,4}/g).join(' '),
   'BIC : SUMUIE22XXX',
-  'Référence à indiquer dans le libellé du virement : '+o.id,
+  'Référence à indiquer dans le libellé du virement : '+displayRef(o),
   '', 'Je confirmerai votre commande dès réception du virement.'
  ].join('\n');
 }
 export async function sendRequestEmails(o){
  // This is an acknowledgment of a REQUEST, never a proof of payment.
- const summary=`Référence : ${o.id}\nClient : ${o.customer.name}\nEmail : ${o.customer.email}\nArticles :\n${formatLines(o)}\nStatut : ${o.status}\nTotal : ${o.quote.totalCents===null?'livraison à confirmer':eur(o.quote.totalCents)}\n`;
+ const summary=`Référence : ${displayRef(o)}\nClient : ${o.customer.name}\nEmail : ${o.customer.email}\nArticles :\n${formatLines(o)}\nStatut : ${o.status}\nTotal : ${o.quote.totalCents===null?'livraison à confirmer':eur(o.quote.totalCents)}\n`;
  try{
-  await sendOrderMail(o,'request-merchant',merchantEmail(),`Nouvelle demande NON PAYÉE ${o.id}`,summary);
-  await sendOrderMail(o,'request-customer',o.customer.email,`Votre demande est enregistrée — ${o.id}`,`Bonjour ${o.customer.name},\n\nJ'ai reçu votre demande de commande au Rucher de la Louve Noire. Elle n'est pas encore confirmée comme payée.\n\n${summary}\n${requestInstructions(o)}\n\nVincent Cothenet`);
+  await sendOrderMail(o,'request-merchant',merchantEmail(),`Nouvelle demande NON PAYÉE ${displayRef(o)}`,summary);
+  await sendOrderMail(o,'request-customer',o.customer.email,`Votre demande est enregistrée — ${displayRef(o)}`,`Bonjour ${o.customer.name},\n\nJ'ai reçu votre demande de commande au Rucher de la Louve Noire. Elle n'est pas encore confirmée comme payée.\n\n${summary}\n${requestInstructions(o)}\n\nVincent Cothenet`);
   o.requestEmailStatus='SENT';
  }catch(err){console.error('Emails demande en attente',o.id,err.message);o.requestEmailStatus='ERROR'}
  o.updatedAt=now();await saveOrder(o);return o;
@@ -97,7 +118,7 @@ function confirmationHtml(order, lines, totals, delivery) {
  <div style="padding:0 24px 20px"><h1 style="text-align:center;font:normal 28px Georgia,serif">Merci pour votre commande !</h1>
  <p>Bonjour ${escape(order.customer.name)},</p><p>J’ai bien reçu votre commande de miel. Voici le détail de votre achat.</p>
  <p style="font-size:14px">Votre paiement est confirmé.</p>
- <div style="padding:16px;background:#f8f5ef"><strong>Commande n° ${escape(order.id)}</strong>${rows}
+ <div style="padding:16px;background:#f8f5ef"><strong>Commande n° ${escape(displayRef(order))}</strong>${rows}
  <div style="border-top:1px solid #cfc7b8;padding-top:10px"><strong>Total payé · ${escape(eur(order.quote.totalCents))}</strong></div></div>
  <p><strong>${escape(delivery)}</strong></p>${order.fulfillment==='handoff'?'<p>Je vous contacterai pour convenir du lieu et de l’heure du retrait dans la vallée de l’Eyrieux.</p>':''}
  <p>À bientôt,<br>Vincent Cothenet</p></div>
@@ -109,15 +130,15 @@ function confirmationHtml(order, lines, totals, delivery) {
 export async function sendPaidEmails(o){
  if(o.status!=='PAID'||!Number.isSafeInteger(o.quote.totalCents))throw Error('Paiement non confirmé');
  if(o.emailStatus==='SENT')return o;
- const content=`Commande ${o.id}\nClient : ${o.customer.name}\nEmail : ${o.customer.email}\nMode : ${o.payment}\nRéception : ${o.fulfillment}\nArticles :\n${formatLines(o)}\nProduits : ${eur(o.quote.productsCents)}\nLivraison : ${eur(o.quote.shippingCents||0)}\nTotal encaissé : ${eur(o.quote.totalCents||0)}\nAdresse : ${o.customer.address}, ${o.customer.postcode} ${o.customer.city}\nTéléphone : ${o.customer.phone}\nNotes : ${o.customer.note||''}\n`;
+ const content=`Commande ${displayRef(o)}\nClient : ${o.customer.name}\nEmail : ${o.customer.email}\nMode : ${o.payment}\nRéception : ${o.fulfillment}\nArticles :\n${formatLines(o)}\nProduits : ${eur(o.quote.productsCents)}\nLivraison : ${eur(o.quote.shippingCents||0)}\nTotal encaissé : ${eur(o.quote.totalCents||0)}\nAdresse : ${o.customer.address}, ${o.customer.postcode} ${o.customer.city}\nTéléphone : ${o.customer.phone}\nNotes : ${o.customer.note||''}\n`;
  try {
   // In case of partial mail failure, leave emailStatus not SENT and alert from admin.
-  await sendOrderMail(o,'paid-merchant',merchantEmail(),`Commande payée ${o.id} — Rucher`,content);
+  await sendOrderMail(o,'paid-merchant',merchantEmail(),`Commande payée ${displayRef(o)} — Rucher`,content);
   const names={printemps:'Miel de printemps',montagne:'Miel de montagne',lavande:'Miel de lavande',chataignier:'Miel de châtaignier',pate:'Pâte miel-cacahuète'};
   const lines=Object.entries(o.cart).map(([sku,n])=>{const [id,size]=sku.split(':');return n+' × '+(names[id]||id)+' · '+(size==='1000'?'1 kg':size+' g');});
   const q=o.quote, totals=['Produits : '+eur(q.subtotalCents??q.productsCents+q.discountCents),...(q.discountCents?['Remise : −'+eur(q.discountCents)]:[]),'Livraison : '+eur(q.shippingCents)];
   const delivery=o.fulfillment==='handoff'?'Retrait sur rendez-vous':o.fulfillment==='pickup'?'Retrait au marché de Saint-Sauveur-de-Montagut'+(q.marketDate?' · '+new Intl.DateTimeFormat('fr-FR',{dateStyle:'full',timeZone:'Europe/Paris'}).format(new Date(q.marketDate+'T12:00:00Z')):''):'Livraison Colissimo';
-  await sendOrderMail(o,'paid-customer',o.customer.email,'Confirmation de votre commande '+o.id,['Bonjour '+o.customer.name+',','Votre paiement est confirmé.',o.id,...lines,...totals,'Total payé : '+eur(q.totalCents),delivery,'Vincent Cothenet'].join('\n'),confirmationHtml(o,lines,totals,delivery));
+  await sendOrderMail(o,'paid-customer',o.customer.email,'Confirmation de votre commande '+displayRef(o),['Bonjour '+o.customer.name+',','Votre paiement est confirmé.',displayRef(o),...lines,...totals,'Total payé : '+eur(q.totalCents),delivery,'Vincent Cothenet'].join('\n'),confirmationHtml(o,lines,totals,delivery));
   o.emailStatus='SENT';o.emailSentAt=now();
  }catch(err){console.error('Emails commande',o.id,err.message);o.emailStatus='ERROR';o.emailErrorAt=now();}
  o.updatedAt=now();await saveOrder(o);return o;
@@ -149,4 +170,3 @@ async function verifyCheckout(o){
 }
 export function publicOrderStatus(o){return {reference:o.id,status:o.status,updatedAt:o.updatedAt,paymentMethod:o.payment,mailSent:o.emailStatus==='SENT'};}
 export function adminOrder(o){const {token,...safe}=o;return safe;}
-
